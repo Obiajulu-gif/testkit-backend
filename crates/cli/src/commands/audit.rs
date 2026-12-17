@@ -210,6 +210,10 @@ pub struct AuditArgs {
     /// never changes that rule.
     #[arg(long, global = true)]
     strict: bool,
+    /// Minimum finding severity that causes `--strict` to fail. Findings below
+    /// this threshold remain in every rendered report.
+    #[arg(long, value_enum, default_value_t = StrictSeverity::Error, global = true)]
+    strict_severity: StrictSeverity,
     /// Output format. JSON and SARIF are intended for automation and code scanning.
     #[arg(long, value_enum, default_value_t = AuditOutputFormat::Text, global = true)]
     format: AuditOutputFormat,
@@ -282,6 +286,11 @@ enum AuditCommand {
         #[arg(long, short = 'o', value_name = "FILE")]
         output: Option<PathBuf>,
     },
+    /// Compare current findings with a baseline without writing either file.
+    PreviewBaseline {
+        #[arg(value_name = "FILE")]
+        file: PathBuf,
+    },
 }
 
 /// Machine- and human-readable audit output formats.
@@ -294,6 +303,21 @@ pub enum AuditOutputFormat {
     Json,
     /// SARIF 2.1.0 for GitHub and other code-scanning systems.
     Sarif,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, ValueEnum)]
+enum StrictSeverity {
+    Note,
+    Warning,
+    #[default]
+    Error,
+}
+
+impl StrictSeverity {
+    fn matches(self, severity: &str) -> bool {
+        let rank = match severity { "error" => 2, "warning" => 1, _ => 0 };
+        rank >= self as u8
+    }
 }
 
 /// Configuration for audit rules, loaded from `.soroban-testkit.toml` or
@@ -477,6 +501,10 @@ pub fn run(args: AuditArgs) -> Result<(), CliError> {
         ),
         _ => None,
     };
+    let preview_baseline_target = match &args.command {
+        Some(AuditCommand::PreviewBaseline { file }) => Some(file.clone()),
+        _ => None,
+    };
 
     for pat in &args.include {
         validate_glob(pat)?;
@@ -604,7 +632,7 @@ pub fn run(args: AuditArgs) -> Result<(), CliError> {
     let mut baseline = if refresh_baseline_target.is_some() {
         Vec::new()
     } else {
-        let mut loaded = load_baseline(&args.baseline)?;
+        let mut loaded = load_baseline(&preview_baseline_target.clone().or(args.baseline.clone()))?;
         normalize_baseline_entries(&mut loaded, &workspace)?;
         loaded
     };
@@ -641,6 +669,24 @@ pub fn run(args: AuditArgs) -> Result<(), CliError> {
         }
     }
 
+    if let Some(path) = preview_baseline_target {
+        let current = build_baseline_entries(&findings);
+        let retained = current.iter().filter(|entry| baseline.contains(entry)).count();
+        let added = current.iter().filter(|entry| !baseline.contains(entry)).count();
+        let removed = baseline.iter().filter(|entry| !current.contains(entry)).count();
+        if args.format == AuditOutputFormat::Json {
+            println!("{}", serde_json::to_string_pretty(&serde_json::json!({
+                "baseline": path,
+                "added": added,
+                "removed": removed,
+                "unchanged": retained,
+                "entries": current
+            })).unwrap());
+        } else {
+            println!("audit: baseline preview {} added, {} removed, {} unchanged", added, removed, retained);
+        }
+        return Ok(());
+    }
     findings.retain(|f| !baseline.iter().any(|b| f.matches_baseline(b)));
     // Paths are final now, so this is the ordering every rendered report
     // is guaranteed to follow.
@@ -723,10 +769,10 @@ pub fn run(args: AuditArgs) -> Result<(), CliError> {
         )));
     }
 
-    if args.strict && !findings.is_empty() {
+    if args.strict && findings.iter().any(|finding| args.strict_severity.matches(&finding.severity)) {
         return Err(CliError(format!(
-            "{} audit finding(s) (--strict)",
-            findings.len()
+            "audit findings at or above {:?} severity (--strict)",
+            args.strict_severity
         )));
     }
     Ok(())
@@ -1854,6 +1900,11 @@ fn output_schema() -> Result<(), CliError> {
                         "source_snippet": {
                             "type": ["string", "null"],
                             "description": "The source line that triggered the finding (sanitized)"
+                        },
+                        "end_line": {
+                            "type": ["integer", "null"],
+                            "minimum": 1,
+                            "description": "Optional final line for a multi-line finding"
                         }
                     },
                     "required": ["file", "line", "rule", "severity", "message"]
@@ -1865,6 +1916,18 @@ fn output_schema() -> Result<(), CliError> {
                     "finding_count": {
                         "type": "integer",
                         "description": "Total number of findings reported"
+                    },
+                    "files_scanned": { "type": "integer", "minimum": 0 },
+                    "by_severity": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "required": ["severity", "count"],
+                            "properties": {
+                                "severity": { "type": "string" },
+                                "count": { "type": "integer", "minimum": 0 }
+                            }
+                        }
                     },
                     "skipped_file_count": {
                         "type": "integer",
